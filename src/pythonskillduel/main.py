@@ -6,20 +6,16 @@ import socket
 import sys
 import threading
 import time
+from copy import deepcopy
+from textwrap import dedent
 
-# Enable ANSI colors in Windows terminals
-os.system("")
+from player import Player
+from skils import Deck, Skill, chose_skill
 
 DEFAULT_PORT = 5555
 DEFAULT_CHAT_PORT = DEFAULT_PORT + 1
 
 MAX_ROUNDS = 12
-MAX_HP = 25
-MAX_MP = 12
-START_HP = 20
-START_MP = 1
-START_SKILLS = 4
-MAX_SKILLS = 9
 
 # Minimal Palette: Black background, White text, Cyan (P1) & Yellow (P2)
 BOLD = "\033[1m"
@@ -38,18 +34,6 @@ BG_WHITE = "\033[47m"
 
 RESET = f"\033[0m{BG_BLACK}{WHITE}"
 
-SKILLS = {
-    "⚔️ 攻击": "造成等同于当前 MP 的伤害 (1~12点，不消耗MP)",
-    "💥 重击": "造成当前 MP + 3 点伤害 (4~15点，高额终结技)",
-    "⚡ 冲击": "无视当前 MP，直接造成固定 5 点伤害 (前期强势)",
-    "📜 计划": "立即额外提升 3 点 MP (上限12，强化后续技能)",
-    "💚 治疗": "回复 当前MP÷2 + 2 点 HP (2~8点，上限25)",
-    "💣 爆破": "造成 当前MP÷2 点伤害(至少1点) 并回复等量 HP",
-    "🌀 掠夺": "从对手处偷取最多 2 点 MP 化为己用 (此消彼长)",
-    "🎁 补给": "随机抽取 2 个新技能加入技能栏 (不消耗出招次数)",
-}
-SKILL_NAMES = list(SKILLS.keys())
-
 
 def get_local_ip():
     """Detect the machine's primary local LAN IPv4 address."""
@@ -63,83 +47,79 @@ def get_local_ip():
 
 def clear_screen():
     if sys.stdout.isatty():
-        os.system("cls" if os.name == "nt" else "clear")
+        os.system("cls" if os.name == "nt" else "clear")  # noqa: S605
         print(f"{BG_BLACK}{WHITE}\033[3J\033[2J\033[H", end="", flush=True)
     else:
         print(f"{BG_BLACK}{WHITE}" + ("\n" * 50), end="", flush=True)
 
 
-def get_max_actions(round_num):
-    return min(3, (round_num - 1) // 2 + 1)
+def get_max_actions(round_num: int):
+    return min((round_num - 1) // 2 + 1, 3)
+    # return {
+    #     1: 1,
+    #     2: 1,
+    #     3: 2,
+    #     4: 2,
+    # }.get(round_num, 3)
 
 
-def draw_skill():
-    return random.choice(SKILL_NAMES)
+def get_live_preview(skill: Skill, player: Player, other: Player):
+    player = deepcopy(player)
+    player_before = deepcopy(player)
+    other_before = deepcopy(other)
+    other = player.use_skill(skill, other)
+
+    effects = []
+    if other_before.hp - other.hp:
+        effects.append(f"{other_before.hp - other.hp} 伤")
+    if other_before.mp - other.mp:
+        effects.append(f"对方扣除 {other_before.mp - other.mp} MP")
+    if player.hp - player_before.hp:
+        effects.append(f"{player.hp - player_before.hp:+} HP")
+    if player.mp - player_before.mp:
+        effects.append(f"{player.mp - player_before.mp:+} MP")
+    if len(player.skills) - len(player_before.skills):
+        effects.append(f"{len(player.skills) - len(player_before.skills):+} 技能")
+
+    return f"→ {BOLD}{' / '.join(effects) if effects else '无效果'}{RESET}"
 
 
-def get_live_preview(skill_name, my_mp):
-    if skill_name == "⚔️ 攻击":
-        return f"→ {BOLD}{my_mp} 伤{RESET}"
-    elif skill_name == "💥 重击":
-        return f"→ {BOLD}{my_mp + 3} 伤{RESET}"
-    elif skill_name == "⚡ 冲击":
-        return f"→ {BOLD}5 伤{RESET}"
-    elif skill_name == "📜 计划":
-        gain = min(3, MAX_MP - my_mp)
-        return f"→ {BOLD}+{gain} MP{RESET}"
-    elif skill_name == "💚 治疗":
-        heal = (my_mp // 2) + 2
-        return f"→ {BOLD}+{heal} HP{RESET}"
-    elif skill_name == "💣 爆破":
-        val = max(1, my_mp // 2)
-        return f"→ {BOLD}{val} 伤 / +{val} HP{RESET}"
-    elif skill_name == "🌀 掠夺":
-        return f"→ {BOLD}偷 2 MP{RESET}"
-    elif skill_name == "🎁 补给":
-        return f"→ {BOLD}+2 技能 (免费){RESET}"
-    return ""
+def build_header(
+    round_num,
+    active_player,
+    p1: Player,
+    p2: Player,
+    actions_left=None,
+    max_actions=None,
+) -> str:
+    turn_badge = f"{BG_CYAN}{BLACK}{BOLD} {p1.name} {RESET}" if active_player == 0 else f"{BG_YELLOW}{BLACK}{BOLD} {p2.name} {RESET}"
+    action_info = f"  |  剩余出招: {BOLD}{actions_left}/{max_actions}{RESET}" if actions_left is not None else ""
+    return dedent(f"""
+        {DIM}{"=" * 56}{RESET}
+        {BOLD}第 {round_num}/{MAX_ROUNDS} 回合{RESET}  |  当前行动: {turn_badge}{action_info}
+        {DIM}{"=" * 56}{RESET}
+          {CYAN}{p1.name:<10}{RESET} HP: {BOLD}{p1.hp}{RESET}/{Player.MAX_HP}   MP: {BOLD}{p1.mp}{RESET}/{Player.MAX_MP}
+          {YELLOW}{p2.name:<10}{RESET} HP: {BOLD}{p2.hp}{RESET}/{Player.MAX_HP}   MP: {BOLD}{p2.mp}{RESET}/{Player.MAX_MP}
+        {DIM}{"-" * 56}{RESET}""")
 
 
-def build_header(round_num, active_player, p1_hp, p1_mp, p2_hp, p2_mp, p1_name="玩家 1", p2_name="玩家 2", actions_left=None, max_actions=None):
-    turn_badge = (
-        f"{BG_CYAN}{BLACK}{BOLD} {p1_name} {RESET}"
-        if active_player == 0
-        else f"{BG_YELLOW}{BLACK}{BOLD} {p2_name} {RESET}"
-    )
-    action_info = (
-        f"  |  剩余出招: {BOLD}{actions_left}/{max_actions}{RESET}"
-        if actions_left is not None
-        else ""
-    )
-    lines = [
-        f"{DIM}{'=' * 56}{RESET}",
-        f"{BOLD}第 {round_num}/{MAX_ROUNDS} 回合{RESET}  |  当前行动: {turn_badge}{action_info}",
-        f"{DIM}{'=' * 56}{RESET}",
-        f"  {CYAN}{p1_name:<10}{RESET} HP: {BOLD}{p1_hp}{RESET}/{MAX_HP}   MP: {BOLD}{p1_mp}{RESET}/{MAX_MP}",
-        f"  {YELLOW}{p2_name:<10}{RESET} HP: {BOLD}{p2_hp}{RESET}/{MAX_HP}   MP: {BOLD}{p2_mp}{RESET}/{MAX_MP}",
-        f"{DIM}{'-' * 56}{RESET}",
-    ]
-    return "\n".join(lines)
+def build_skill_slots(p1: Player, p2: Player) -> str:
+    skills_count = len(p1.skills)
 
-
-def build_skill_slots(skills, my_mp):
-    lines = [f"{BOLD}你的技能栏 ({len(skills)}/{MAX_SKILLS}):{RESET}"]
-    if not skills:
+    lines = [f"{BOLD}你的技能栏 ({skills_count}/{Player.MAX_SKILLS}):{RESET}"]
+    if not p1.skills:
         lines.append(f"  {DIM}(暂无技能){RESET}")
     else:
-        for row_start in range(0, len(skills), 3):
-            cells = [
-                f"{BOLD}[{idx + 1}]{RESET} {skills[idx]}"
-                for idx in range(row_start, min(row_start + 3, len(skills)))
-            ]
+        for row_start in range(0, skills_count, 3):
+            cells = [f"{BOLD}[{idx + 1}]{RESET} {p1.skills[idx].name}" for idx in range(row_start, min(row_start + 3, skills_count))]
             lines.append("  " + "    ".join(cells))
 
-    unique_in_hand = list(dict.fromkeys(skills))
+    unique_in_hand = list(dict.fromkeys(p1.skills))
     if unique_in_hand:
         lines.append(f"{DIM}{'-' * 56}{RESET}")
-        lines.append(f"{BOLD}手牌技能详情 {DIM}(括号内为当前 {my_mp} MP 下的实际效果){RESET}:")
-        for sk in unique_in_hand:
-            lines.append(f"  {sk}  {DIM}{SKILLS[sk]}{RESET} {get_live_preview(sk, my_mp)}")
+        lines.append(f"{BOLD}手牌技能详情 {DIM}(箭头为当前的实际效果){RESET}:")
+
+        lines.extend(f"  {sk.name}  {DIM}{sk.description}{RESET} {get_live_preview(sk, p1, p2)}" for sk in unique_in_hand)
 
     lines.append(f"{DIM}{'-' * 56}{RESET}")
     return "\n".join(lines)
@@ -152,28 +132,27 @@ def build_rules_block(mode_subtitle, p1_label="玩家 1", p2_label="玩家 2"):
         f"{DIM}               {mode_subtitle}{RESET}",
         f"{DIM}{'=' * 56}{RESET}\n",
         f"{BOLD}初始状态 (双方相同){RESET}",
-        f"  {CYAN}{p1_label:<12}{RESET} HP: {BOLD}{START_HP}{RESET}/{MAX_HP}   MP: {BOLD}{START_MP}{RESET}/{MAX_MP}   初始 {START_SKILLS} 技能",
-        f"  {YELLOW}{p2_label:<12}{RESET} HP: {BOLD}{START_HP}{RESET}/{MAX_HP}   MP: {BOLD}{START_MP}{RESET}/{MAX_MP}   初始 {START_SKILLS} 技能\n",
+        f"  {CYAN}{p1_label:<12}{RESET} HP: {BOLD}{Player.START_HP}{RESET}/{Player.MAX_HP}   MP: {BOLD}{Player.START_MP}{RESET}/{Player.MAX_MP}   初始 {Player.START_SKILLS} 技能",
+        f"  {YELLOW}{p2_label:<12}{RESET} HP: {BOLD}{Player.START_HP}{RESET}/{Player.MAX_HP}   MP: {BOLD}{Player.START_MP}{RESET}/{Player.MAX_MP}   初始 {Player.START_SKILLS} 技能\n",
         f"{BOLD}核心规则{RESET}",
         f"  1. {BOLD}随机先手:{RESET} 每局开始随机决定先攻方",
-        f"  2. {BOLD}自动获取:{RESET} 首回合获得 {START_SKILLS} 个技能，每回合开始自动抽 1 个 (上限 {MAX_SKILLS} 个)",
+        f"  2. {BOLD}自动获取:{RESET} 首回合获得 {Player.START_SKILLS} 个技能，每回合开始自动抽 1 个 (上限 {Player.MAX_SKILLS} 个)",
         f"  3. {BOLD}回合连击:{RESET} 第 1–2 回合可用 {BOLD}1{RESET} 个技能，第 3–4 回合可用 {BOLD}2{RESET} 个，第 5+ 回合可用 {BOLD}3{RESET} 个",
         f"  4. {BOLD}联机聊天:{RESET} 轮到出招时输入 {MAGENTA}C{RESET} 进聊天；等待对手时直接打字回车即聊天\n",
         f"{BOLD}技能池详细说明{RESET}",
     ]
-    for name, desc in SKILLS.items():
-        lines.append(f"  {name}  {DIM}- {desc}{RESET}")
+    lines.extend(f"  {skill.name}  {DIM}- {skill.description}{RESET}" for skill in sorted(Skill.all))
     lines.append(f"\n{DIM}{'-' * 56}{RESET}")
     return "\n".join(lines)
 
 
-def build_end_screen(p1_hp, p1_mp, p2_hp, p2_mp, round_num, p1_name="玩家 1", p2_name="玩家 2"):
-    if p1_hp == p2_hp:
+def build_end_screen(p1: Player, p2: Player, round_num) -> str:
+    if p1.hp == p2.hp:
         banner = f"                 {BG_WHITE}{BLACK}{BOLD}   🤝 势均力敌 · 平局   {RESET}\n"
-    elif p1_hp > p2_hp:
-        banner = f"                 {BG_CYAN}{BLACK}{BOLD}   🏆 {p1_name} 获得胜利   {RESET}\n"
+    elif p1.hp > p2.hp:
+        banner = f"                 {BG_CYAN}{BLACK}{BOLD}   🏆 {p1.name} 获得胜利   {RESET}\n"
     else:
-        banner = f"                 {BG_YELLOW}{BLACK}{BOLD}   🏆 {p2_name} 获得胜利   {RESET}\n"
+        banner = f"                 {BG_YELLOW}{BLACK}{BOLD}   🏆 {p2.name} 获得胜利   {RESET}\n"
 
     lines = [
         f"{DIM}{'=' * 56}{RESET}",
@@ -182,100 +161,73 @@ def build_end_screen(p1_hp, p1_mp, p2_hp, p2_mp, round_num, p1_name="玩家 1", 
         f"{DIM}{'=' * 56}{RESET}\n",
         banner,
         f"{BOLD}最终战绩{RESET}",
-        f"  {CYAN}{p1_name:<10}{RESET} 剩余 HP: {BOLD}{max(0, p1_hp)}{RESET}   剩余 MP: {BOLD}{p1_mp}{RESET}",
-        f"  {YELLOW}{p2_name:<10}{RESET} 剩余 HP: {BOLD}{max(0, p2_hp)}{RESET}   剩余 MP: {BOLD}{p2_mp}{RESET}\n",
+        f"  {CYAN}{p1.name:<10}{RESET} 剩余 HP: {BOLD}{max(0, p1.hp)}{RESET}   剩余 MP: {BOLD}{p1.mp}{RESET}",
+        f"  {YELLOW}{p2.name:<10}{RESET} 剩余 HP: {BOLD}{max(0, p2.hp)}{RESET}   剩余 MP: {BOLD}{p2.mp}{RESET}\n",
         f"{DIM}{'-' * 56}{RESET}",
     ]
     return "\n".join(lines)
 
 
-def use_skill(skill_name, my_hp, my_mp, opp_hp, opp_mp, my_skills):
-    if skill_name == "⚔️ 攻击":
-        opp_hp -= my_mp
-    elif skill_name == "💥 重击":
-        opp_hp -= my_mp + 3
-    elif skill_name == "⚡ 冲击":
-        opp_hp -= 5
-    elif skill_name == "📜 计划":
-        my_mp += min(3, MAX_MP - my_mp)
-    elif skill_name == "💚 治疗":
-        heal = (my_mp // 2) + 2
-        my_hp += min(heal, MAX_HP - my_hp)
-    elif skill_name == "💣 爆破":
-        dmg = max(1, my_mp // 2)
-        opp_hp -= dmg
-        my_hp += min(dmg, MAX_HP - my_hp)
-    elif skill_name == "🌀 掠夺":
-        stolen = min(2, opp_mp)
-        opp_mp -= stolen
-        my_mp += min(stolen, MAX_MP - my_mp)
-    elif skill_name == "🎁 补给":
-        for _ in range(2):
-            if len(my_skills) >= MAX_SKILLS:
-                break
-            my_skills.append(draw_skill())
-    return my_hp, my_mp, opp_hp, opp_mp
-
-
 # --- AI Engine ---
 
-def simulate_action(skill_name, ai_hp, ai_mp, p_hp, p_mp):
-    if skill_name == "⚔️ 攻击":
-        p_hp -= ai_mp
-    elif skill_name == "💥 重击":
-        p_hp -= ai_mp + 3
-    elif skill_name == "⚡ 冲击":
-        p_hp -= 5
-    elif skill_name == "📜 计划":
-        ai_mp += min(3, MAX_MP - ai_mp)
-    elif skill_name == "💚 治疗":
-        ai_hp += min((ai_mp // 2) + 2, MAX_HP - ai_hp)
-    elif skill_name == "💣 爆破":
-        dmg = max(1, ai_mp // 2)
-        p_hp -= dmg
-        ai_hp += min(dmg, MAX_HP - ai_hp)
-    elif skill_name == "🌀 掠夺":
-        stolen = min(2, p_mp)
-        p_mp -= stolen
-        ai_mp += min(stolen, MAX_MP - ai_mp)
-    return ai_hp, ai_mp, p_hp, p_mp
+
+def simulate_action(skill: Skill, ai_hp, ai_mp, p_hp, p_mp):
+    p1 = Player(hp=ai_hp, mp=ai_mp)
+    p2 = Player(hp=p_hp, mp=p_mp)
+    p2 = p1.use_skill(skill, p2)
+    return p1.hp, p1.mp, p2.hp, p2.mp
 
 
-def evaluate_state(ai_hp, ai_mp, p_hp, p_mp, cards_spent, round_num, max_actions):
-    if p_hp <= 0:
+def evaluate_state(ai: Player, p: Player, cards_spent, round_num, max_actions):
+    if not p.alive:
         return 10000.0 - cards_spent
 
     rounds_left = MAX_ROUNDS - round_num
-    hp_weight = 3.2 if ai_hp <= 9 else (2.3 if ai_hp <= 15 else 1.6)
-    opp_hp_weight = 2.6 if p_hp <= 10 else 2.0
-    mp_weight = max(0.2, min(1.8, rounds_left * 0.25))
+    hp_weight = (
+        3.2 if ai.hp <= 9 else 
+        2.3 if ai.hp <= 15 else
+        1.6
+    )  # fmt: skip
+    opp_hp_weight = 2.6 if p.hp <= 10 else 2.0
+    mp_weight = min(max(0.2, rounds_left * 0.25), 1.8)
 
     card_cost = 3.8 if max_actions == 1 else (3.1 if max_actions == 2 else 2.5)
     if round_num >= MAX_ROUNDS - 1:
         card_cost = 0.5
 
-    return (
-        ai_hp * hp_weight
-        - p_hp * opp_hp_weight
-        + (ai_mp - p_mp * 0.7) * mp_weight
-        - cards_spent * card_cost
-    )
+    return ai.hp * hp_weight - p.hp * opp_hp_weight + (ai.mp - p.mp * 0.7) * mp_weight - cards_spent * card_cost
 
 
-def ai_choose_next_skill(ai_skills, ai_hp, ai_mp, p_hp, p_mp, actions_left, round_num, max_actions):
-    if not ai_skills or actions_left <= 0:
+def ai_choose_next_skill(ai: Player, p: Player, actions_left, round_num, max_actions) -> None | int:
+    if not ai.skills or actions_left <= 0:
         return None
 
-    if "🎁 补给" in ai_skills and len(ai_skills) <= MAX_SKILLS - 1:
-        return ai_skills.index("🎁 补给")
+    if Deck.supply in ai.skills and len(ai.skills) <= Player.MAX_SKILLS - 1:
+        return ai.skills.index(Deck.supply)
 
-    best_score = evaluate_state(ai_hp, ai_mp, p_hp, p_mp, 0, round_num, max_actions)
+    best_score = evaluate_state(ai, p, 0, round_num, max_actions)
     best_first_idx = None
 
-    def dfs(remaining_indices, cur_ai_hp, cur_ai_mp, cur_p_hp, cur_p_mp, acts, spent, first_idx):
+    # 不敢动。。。等待有缘人
+    def dfs(
+        remaining_indices,
+        cur_ai_hp,
+        cur_ai_mp,
+        cur_p_hp,
+        cur_p_mp,
+        acts,
+        spent,
+        first_idx,
+    ):
         nonlocal best_score, best_first_idx
         if spent > 0:
-            score = evaluate_state(cur_ai_hp, cur_ai_mp, cur_p_hp, cur_p_mp, spent, round_num, max_actions)
+            score = evaluate_state(
+                Player(hp=cur_ai_hp, mp=cur_ai_mp),
+                Player(hp=cur_p_hp, mp=cur_p_mp),
+                spent,
+                round_num,
+                max_actions,
+            )
             if score > best_score:
                 best_score = score
                 best_first_idx = first_idx
@@ -285,14 +237,12 @@ def ai_choose_next_skill(ai_skills, ai_hp, ai_mp, p_hp, p_mp, actions_left, roun
 
         seen_types = set()
         for idx in remaining_indices:
-            sk = ai_skills[idx]
+            sk = ai.skills[idx]
             if sk == "🎁 补给" or sk in seen_types:
                 continue
             seen_types.add(sk)
 
-            n_ai_hp, n_ai_mp, n_p_hp, n_p_mp = simulate_action(
-                sk, cur_ai_hp, cur_ai_mp, cur_p_hp, cur_p_mp
-            )
+            n_ai_hp, n_ai_mp, n_p_hp, n_p_mp = simulate_action(sk, cur_ai_hp, cur_ai_mp, cur_p_hp, cur_p_mp)
             next_rem = [i for i in remaining_indices if i != idx]
             dfs(
                 next_rem,
@@ -305,11 +255,12 @@ def ai_choose_next_skill(ai_skills, ai_hp, ai_mp, p_hp, p_mp, actions_left, roun
                 idx if first_idx is None else first_idx,
             )
 
-    dfs(list(range(len(ai_skills))), ai_hp, ai_mp, p_hp, p_mp, actions_left, 0, None)
+    dfs(list(range(len(ai.skills))), ai.hp, ai.mp, p.hp, p.mp, actions_left, 0, None)
     return best_first_idx
 
 
 # --- Mode 1: Single Player vs AI ---
+
 
 def run_ai_mode():
     clear_screen()
@@ -317,13 +268,11 @@ def run_ai_mode():
     input(f"{BOLD}按 Enter 键开始对决...{RESET}")
 
     while True:
-        p1_hp, p1_mp = START_HP, START_MP
-        ai_hp, ai_mp = START_HP, START_MP
-        p1_skills = random.choices(SKILL_NAMES, k=START_SKILLS)
-        ai_skills = random.choices(SKILL_NAMES, k=START_SKILLS)
+        p1 = Player("玩家 (你)")
+        ai = Player("🤖 AI 对手")
 
         first_player = random.choice([0, 1])
-        player = first_player
+        current_player = first_player
         turns_played = 0
         first_label = f"{CYAN}{BOLD}玩家 (你){RESET}" if first_player == 0 else f"{YELLOW}{BOLD}🤖 AI 对手{RESET}"
 
@@ -332,87 +281,85 @@ def run_ai_mode():
             max_actions = get_max_actions(round_num)
             coin_banner = f"🎲 {BOLD}随机先手:{RESET} 本局由 {first_label} 先攻！\n{DIM}{'-' * 56}{RESET}" if turns_played == 0 else ""
 
-            if player == 0:
-                if len(p1_skills) < MAX_SKILLS:
-                    drawn = draw_skill()
-                    p1_skills.append(drawn)
+            if current_player == 0:
+                if len(p1.skills) < Player.MAX_SKILLS:
+                    (drawn,) = chose_skill()
+                    p1.skills.append(drawn)
                     draw_notice = f"✨ {BOLD}本回合获得:{RESET} {CYAN}{BOLD}{drawn}{RESET}"
                 else:
-                    draw_notice = f"{DIM}⚠️ 技能栏已满 ({MAX_SKILLS}/{MAX_SKILLS})，本回合未抽取新技能{RESET}"
+                    draw_notice = f"{DIM}⚠️ 技能栏已满 ({Player.MAX_SKILLS}/{Player.MAX_SKILLS})，本回合未抽取新技能{RESET}"
 
                 actions_left = max_actions
                 first_prompt = True
-                while actions_left > 0 and p1_skills and p1_hp > 0 and ai_hp > 0:
+                while actions_left > 0 and p1.skills and p1.alive and ai.alive:
                     clear_screen()
-                    print(build_header(round_num, 0, p1_hp, p1_mp, ai_hp, ai_mp, "玩家 (你)", "🤖 AI 对手", actions_left, max_actions))
+                    print(build_header(round_num, 0, p1, ai, actions_left, max_actions))
                     if coin_banner:
                         print(coin_banner)
                     if first_prompt:
                         print(draw_notice)
                         print(f"{DIM}{'-' * 56}{RESET}")
                         first_prompt = False
-                    print(build_skill_slots(p1_skills, p1_mp))
+                    print(build_skill_slots(p1, ai))
 
-                    valid_choices = [str(i + 1) for i in range(len(p1_skills))]
-                    sk_choice = input(
-                        f"选择要使用的技能 {BOLD}[1-{len(p1_skills)}]{RESET}，或输入 {BOLD}[0]{RESET} 结束回合: "
-                    ).strip()
+                    valid_choices = [str(i) for i in range(1, len(p1.skills) + 1)]
+                    sk_choice = input(f"选择要使用的技能 {BOLD}[1,{len(p1.skills)}]{RESET}，或输入 {BOLD}[0]{RESET} 结束回合: ").strip()
                     while sk_choice not in valid_choices and sk_choice != "0":
-                        sk_choice = input(f"{RED}输入无效，请选择 1-{len(p1_skills)} 或 0 结束回合: {RESET}").strip()
+                        sk_choice = input(f"{RED}输入无效，请选择 1,{len(p1.skills)} 或 0 结束回合: {RESET}").strip()
 
                     if sk_choice == "0":
                         break
 
-                    chosen_skill = p1_skills.pop(int(sk_choice) - 1)
-                    p1_hp, p1_mp, ai_hp, ai_mp = use_skill(
-                        chosen_skill, p1_hp, p1_mp, ai_hp, ai_mp, p1_skills
-                    )
-                    if chosen_skill != "🎁 补给":
+                    chosen_skill = p1.skills.pop(int(sk_choice) - 1)
+                    ai = p1.use_skill(chosen_skill, ai)
+                    if chosen_skill != Deck.supply:
                         actions_left -= 1
 
-                p1_mp = min(MAX_MP, p1_mp + 1)
+                p1.mp += 1
             else:
-                if len(ai_skills) < MAX_SKILLS:
-                    ai_skills.append(draw_skill())
+                if len(ai.skills) < Player.MAX_SKILLS:
+                    ai.skills.extend(chose_skill())
 
                 actions_left = max_actions
                 clear_screen()
-                print(build_header(round_num, 1, p1_hp, p1_mp, ai_hp, ai_mp, "玩家 (你)", "🤖 AI 对手", actions_left, max_actions))
+                print(build_header(round_num, 1, p1, ai, actions_left, max_actions))
                 if coin_banner:
                     print(coin_banner)
-                print(build_skill_slots(p1_skills, p1_mp))
+                print(build_skill_slots(p1, ai))
                 print(f"{YELLOW}🤖 AI 正在思考策略...{RESET}")
                 time.sleep(0.9)
 
-                while actions_left > 0 and ai_skills and p1_hp > 0 and ai_hp > 0:
+                while actions_left > 0 and ai.skills and p1.alive and ai.alive:
                     chosen_idx = ai_choose_next_skill(
-                        ai_skills, ai_hp, ai_mp, p1_hp, p1_mp, actions_left, round_num, max_actions
+                        ai,
+                        p1,
+                        actions_left,
+                        round_num,
+                        max_actions,
                     )
                     if chosen_idx is None:
                         break
 
-                    chosen_skill = ai_skills.pop(chosen_idx)
-                    ai_hp, ai_mp, p1_hp, p1_mp = use_skill(
-                        chosen_skill, ai_hp, ai_mp, p1_hp, p1_mp, ai_skills
-                    )
-                    if chosen_skill != "🎁 补给":
+                    chosen_skill = ai.skills.pop(chosen_idx)
+                    p1 = ai.use_skill(chosen_skill, p1)
+                    if chosen_skill != Deck.supply:
                         actions_left -= 1
 
                     clear_screen()
-                    print(build_header(round_num, 1, p1_hp, p1_mp, ai_hp, ai_mp, "玩家 (你)", "🤖 AI 对手", actions_left, max_actions))
-                    print(build_skill_slots(p1_skills, p1_mp))
+                    print(build_header(round_num, 1, p1, ai, actions_left, max_actions))
+                    print(build_skill_slots(p1, ai))
                     print(f"{YELLOW}🤖 AI 行动中...{RESET}")
-                    time.sleep(0.75)
+                    time.sleep(1)
 
-                ai_mp = min(MAX_MP, ai_mp + 1)
+                ai.mp += 1
 
             turns_played += 1
-            if p1_hp <= 0 or ai_hp <= 0 or turns_played >= MAX_ROUNDS * 2:
+            if not (p1.alive and ai.alive) or turns_played >= MAX_ROUNDS * 2:
                 break
-            player = 1 - player
+            current_player = 1 - current_player
 
         clear_screen()
-        print(build_end_screen(p1_hp, p1_mp, ai_hp, ai_mp, round_num, "玩家 (你)", "🤖 AI 对手"))
+        print(build_end_screen(p1, ai, round_num))
         choice = input(f"输入 {BOLD}R{RESET} 再来一局，直接按 {BOLD}Enter{RESET} 返回主菜单: ").strip().lower()
         if choice != "r":
             break
@@ -420,16 +367,15 @@ def run_ai_mode():
 
 # --- Mode 2: Local Hot-Seat 2-Player ---
 
+
 def run_local_2p_mode():
     clear_screen()
     print(build_rules_block(f"最多 {MAX_ROUNDS} 回合 · 同屏双人对决"))
     input(f"{BOLD}按 Enter 键开始对决...{RESET}")
 
     while True:
-        p1_hp, p1_mp = START_HP, START_MP
-        p2_hp, p2_mp = START_HP, START_MP
-        p1_skills = random.choices(SKILL_NAMES, k=START_SKILLS)
-        p2_skills = random.choices(SKILL_NAMES, k=START_SKILLS)
+        p1 = Player("玩家 1")
+        p2 = Player("玩家 2")
 
         first_player = random.choice([0, 1])
         player = first_player
@@ -440,40 +386,46 @@ def run_local_2p_mode():
             round_num = (turns_played // 2) + 1
             turn_color = CYAN if player == 0 else YELLOW
             p_name = "玩家 1" if player == 0 else "玩家 2"
-            my_skills = p1_skills if player == 0 else p2_skills
+            my_skills = p1.skills if player == 0 else p2.skills
             max_actions = get_max_actions(round_num)
 
             # Privacy screen between turns so players don't see each other's hand
             clear_screen()
-            print(build_header(round_num, player, p1_hp, p1_mp, p2_hp, p2_mp))
+            print(build_header(round_num, player, p1, p2))
             if turns_played == 0:
                 print(f"🎲 {BOLD}随机先手:{RESET} 本局由 {first_label} 先攻！")
                 print(f"{DIM}{'-' * 56}{RESET}")
             input(f"请将屏幕交给 {turn_color}{BOLD}{p_name}{RESET}，准备好后按 {BOLD}Enter{RESET} 查看手牌...")
 
-            if len(my_skills) < MAX_SKILLS:
-                drawn = draw_skill()
+            if len(my_skills) < Player.MAX_SKILLS:
+                (drawn,) = chose_skill()
                 my_skills.append(drawn)
                 draw_notice = f"✨ {BOLD}本回合获得:{RESET} {turn_color}{BOLD}{drawn}{RESET}"
             else:
-                draw_notice = f"{DIM}⚠️ 技能栏已满 ({MAX_SKILLS}/{MAX_SKILLS})，本回合未抽取新技能{RESET}"
+                draw_notice = f"{DIM}⚠️ 技能栏已满 ({Player.MAX_SKILLS}/{Player.MAX_SKILLS})，本回合未抽取新技能{RESET}"
 
             actions_left = max_actions
             first_prompt = True
-            while actions_left > 0 and my_skills and p1_hp > 0 and p2_hp > 0:
-                my_mp = p1_mp if player == 0 else p2_mp
+            while actions_left > 0 and my_skills and p1.alive and p2.alive:
                 clear_screen()
-                print(build_header(round_num, player, p1_hp, p1_mp, p2_hp, p2_mp, actions_left=actions_left, max_actions=max_actions))
+                print(
+                    build_header(
+                        round_num,
+                        player,
+                        p1,
+                        p2,
+                        actions_left=actions_left,
+                        max_actions=max_actions,
+                    )
+                )
                 if first_prompt:
                     print(draw_notice)
                     print(f"{DIM}{'-' * 56}{RESET}")
                     first_prompt = False
-                print(build_skill_slots(my_skills, my_mp))
+                print(build_skill_slots(*((p1, p2) if player == 0 else (p2, p1))))
 
                 valid_choices = [str(i + 1) for i in range(len(my_skills))]
-                sk_choice = input(
-                    f"选择要使用的技能 {BOLD}[1-{len(my_skills)}]{RESET}，或输入 {BOLD}[0]{RESET} 结束回合: "
-                ).strip()
+                sk_choice = input(f"选择要使用的技能 {BOLD}[1-{len(my_skills)}]{RESET}，或输入 {BOLD}[0]{RESET} 结束回合: ").strip()
                 while sk_choice not in valid_choices and sk_choice != "0":
                     sk_choice = input(f"{RED}输入无效，请选择 1-{len(my_skills)} 或 0 结束回合: {RESET}").strip()
 
@@ -482,35 +434,32 @@ def run_local_2p_mode():
 
                 chosen_skill = my_skills.pop(int(sk_choice) - 1)
                 if player == 0:
-                    p1_hp, p1_mp, p2_hp, p2_mp = use_skill(
-                        chosen_skill, p1_hp, p1_mp, p2_hp, p2_mp, p1_skills
-                    )
+                    p2 = p1.use_skill(chosen_skill, p2)
                 else:
-                    p2_hp, p2_mp, p1_hp, p1_mp = use_skill(
-                        chosen_skill, p2_hp, p2_mp, p1_hp, p1_mp, p2_skills
-                    )
+                    p1 = p2.use_skill(chosen_skill, p2)
 
-                if chosen_skill != "🎁 补给":
+                if chosen_skill != Deck.supply:
                     actions_left -= 1
 
             if player == 0:
-                p1_mp = min(MAX_MP, p1_mp + 1)
+                p1.mp += 1
             else:
-                p2_mp = min(MAX_MP, p2_mp + 1)
+                p2.mp += 1
 
             turns_played += 1
-            if p1_hp <= 0 or p2_hp <= 0 or turns_played >= MAX_ROUNDS * 2:
+            if not (p1.alive and p2.alive) or turns_played >= MAX_ROUNDS * 2:
                 break
             player = 1 - player
 
         clear_screen()
-        print(build_end_screen(p1_hp, p1_mp, p2_hp, p2_mp, round_num))
+        print(build_end_screen(p1, p2, round_num))
         choice = input(f"输入 {BOLD}R{RESET} 再来一局，直接按 {BOLD}Enter{RESET} 返回主菜单: ").strip().lower()
         if choice != "r":
             break
 
 
 # --- Mode 3 & 4: Online Multiplayer (Host & Join) with Chat ---
+
 
 class RemoteClient:
     def __init__(self, conn):
@@ -528,7 +477,7 @@ class RemoteClient:
                     break
                 try:
                     msg = json.loads(line)
-                except Exception:
+                except Exception:  # noqa: S112
                     continue
                 t = msg.get("type")
                 if t == "chat":
@@ -557,10 +506,7 @@ class RemoteClient:
         if on_chat is not None:
             self.on_chat = on_chat
         self.send_screen(screen_text, prompt)
-        if not host_can_chat:
-            val = self.msg_queue.get()
-        else:
-            val = self._wait_with_host_chat()
+        val = self.msg_queue.get() if not host_can_chat else self._wait_with_host_chat()
         if val is None:
             raise ConnectionError("玩家 2 已断开连接。")
         return val
@@ -568,9 +514,11 @@ class RemoteClient:
     def _wait_with_host_chat(self):
         try:
             import select as _sel
+
             has_select = True
         except Exception:
             has_select = False
+
         while True:
             try:
                 v = self.msg_queue.get_nowait()
@@ -579,9 +527,10 @@ class RemoteClient:
                 pass
             if self.closed.is_set():
                 return None
+
             if has_select:
                 try:
-                    r, _, _ = _sel.select([sys.stdin], [], [], 0.15)
+                    r, _, _ = _sel.select([sys.stdin], [], [], 0.15)  # type: ignore
                 except Exception:
                     r = []
                 if r:
@@ -611,11 +560,9 @@ def prompt_port(default_port=DEFAULT_PORT):
         print(f"{RED}端口号无效，请输入 1–65535 之间的数字。{RESET}")
 
 
-def play_online_match(p2: RemoteClient):
-    p1_hp, p1_mp = START_HP, START_MP
-    p2_hp, p2_mp = START_HP, START_MP
-    p1_skills = random.choices(SKILL_NAMES, k=START_SKILLS)
-    p2_skills = random.choices(SKILL_NAMES, k=START_SKILLS)
+def play_online_match(p2_rc: RemoteClient):
+    p1 = Player("玩家 1")
+    p2 = Player("玩家 2")
 
     first_player = random.choice([0, 1])
     player = first_player
@@ -626,7 +573,7 @@ def play_online_match(p2: RemoteClient):
         sys.stdout.write(f"\r\033[2K{MAGENTA}[聊天] 玩家 2: {text}{RESET}\n")
         sys.stdout.flush()
 
-    p2.on_chat = host_on_chat
+    p2_rc.on_chat = host_on_chat
 
     def host_input_with_chat(prompt_text, screen_text):
         while True:
@@ -635,7 +582,7 @@ def play_online_match(p2: RemoteClient):
                 chat_text = input(f"{MAGENTA}聊天消息 (回车取消): {RESET}")
                 if chat_text.strip():
                     try:
-                        p2.send_chat(chat_text)
+                        p2_rc.send_chat(chat_text)
                     except Exception:
                         pass
                     print(f"{MAGENTA}[聊天] 我: {chat_text}{RESET}")
@@ -647,40 +594,54 @@ def play_online_match(p2: RemoteClient):
     while True:
         round_num = (turns_played // 2) + 1
         turn_color = CYAN if player == 0 else YELLOW
-        my_skills = p1_skills if player == 0 else p2_skills
+        my_skills = p1.skills if player == 0 else p2.skills
         max_actions = get_max_actions(round_num)
 
-        if len(my_skills) < MAX_SKILLS:
-            drawn = draw_skill()
+        if len(my_skills) < Player.MAX_SKILLS:
+            (drawn,) = chose_skill()
             my_skills.append(drawn)
             draw_notice = f"✨ {BOLD}本回合获得:{RESET} {turn_color}{BOLD}{drawn}{RESET}"
         else:
-            draw_notice = f"{DIM}⚠️ 技能栏已满 ({MAX_SKILLS}/{MAX_SKILLS})，本回合未抽取新技能{RESET}"
+            draw_notice = f"{DIM}⚠️ 技能栏已满 ({Player.MAX_SKILLS}/{Player.MAX_SKILLS})，本回合未抽取新技能{RESET}"
 
         actions_left = max_actions
         first_prompt = True
 
-        while actions_left > 0 and my_skills and p1_hp > 0 and p2_hp > 0:
+        while actions_left > 0 and my_skills and p1.alive and p2.alive:
             coin_banner = f"🎲 {BOLD}随机先手:{RESET} 本局由 {first_label} 先攻！\n{DIM}{'-' * 56}{RESET}" if turns_played == 0 else ""
 
             if player == 0:
-                p2_wait = build_header(round_num, 0, p1_hp, p1_mp, p2_hp, p2_mp, actions_left=actions_left, max_actions=max_actions)
+                p2_wait = build_header(
+                    round_num,
+                    0,
+                    p1,
+                    p2,
+                    actions_left=actions_left,
+                    max_actions=max_actions,
+                )
                 if coin_banner:
                     p2_wait += f"\n{coin_banner}"
-                p2_wait += "\n" + build_skill_slots(p2_skills, p2_mp) + f"\n{CYAN}⏳ 正在等待玩家 1 出招...{RESET}"
+                p2_wait += "\n" + build_skill_slots(p2, p1) + f"\n{CYAN}⏳ 正在等待玩家 1 出招...{RESET}"
                 p2_wait += f"\n{DIM}(你随时可以直接打字聊天，回车发送；轮到你出招时输入 C 聊天){RESET}"
-                p2.send_screen(p2_wait, None)
+                p2_rc.send_screen(p2_wait, None)
 
-                p1_screen = build_header(round_num, 0, p1_hp, p1_mp, p2_hp, p2_mp, actions_left=actions_left, max_actions=max_actions)
+                p1_screen = build_header(
+                    round_num,
+                    0,
+                    p1,
+                    p2,
+                    actions_left=actions_left,
+                    max_actions=max_actions,
+                )
                 if coin_banner:
                     p1_screen += f"\n{coin_banner}"
                 if first_prompt:
                     p1_screen += f"\n{draw_notice}\n{DIM}{'-' * 56}{RESET}"
                     first_prompt = False
-                p1_screen += "\n" + build_skill_slots(p1_skills, p1_mp) + f"\n{DIM}输入 C 可发送聊天消息{RESET}"
+                p1_screen += "\n" + build_skill_slots(p1, p2) + f"\n{DIM}输入 C 可发送聊天消息{RESET}"
 
-                valid_choices = [str(i + 1) for i in range(len(p1_skills))]
-                prompt = f"选择要使用的技能 {BOLD}[1-{len(p1_skills)}]{RESET}，{BOLD}[0]{RESET} 结束回合，{MAGENTA}[C]{RESET} 聊天: "
+                valid_choices = [str(i + 1) for i in range(len(p1.skills))]
+                prompt = f"选择要使用的技能 {BOLD}[1-{len(p1.skills)}]{RESET}，{BOLD}[0]{RESET} 结束回合，{MAGENTA}[C]{RESET} 聊天: "
                 clear_screen()
                 print(p1_screen)
                 sk_choice = host_input_with_chat(prompt, p1_screen)
@@ -688,32 +649,47 @@ def play_online_match(p2: RemoteClient):
                     clear_screen()
                     print(p1_screen)
                     sk_choice = host_input_with_chat(
-                        f"{RED}输入无效，请选择 1-{len(p1_skills)} 或 0 结束回合: {RESET}", p1_screen
+                        f"{RED}输入无效，请选择 1-{len(p1.skills)} 或 0 结束回合: {RESET}",
+                        p1_screen,
                     )
             else:
-                p1_wait = build_header(round_num, 1, p1_hp, p1_mp, p2_hp, p2_mp, actions_left=actions_left, max_actions=max_actions)
+                p1_wait = build_header(
+                    round_num,
+                    1,
+                    p1,
+                    p2,
+                    actions_left=actions_left,
+                    max_actions=max_actions,
+                )
                 if coin_banner:
                     p1_wait += f"\n{coin_banner}"
-                p1_wait += "\n" + build_skill_slots(p1_skills, p1_mp) + f"\n{YELLOW}⏳ 正在等待玩家 2 出招...{RESET}"
+                p1_wait += "\n" + build_skill_slots(p1, p2) + f"\n{YELLOW}⏳ 正在等待玩家 2 出招...{RESET}"
                 p1_wait += f"\n{DIM}(此状态下可直接打字回车聊天；客机聊天会实时显示){RESET}"
                 clear_screen()
                 print(p1_wait)
 
-                p2_screen = build_header(round_num, 1, p1_hp, p1_mp, p2_hp, p2_mp, actions_left=actions_left, max_actions=max_actions)
+                p2_screen = build_header(
+                    round_num,
+                    1,
+                    p1,
+                    p2,
+                    actions_left=actions_left,
+                    max_actions=max_actions,
+                )
                 if coin_banner:
                     p2_screen += f"\n{coin_banner}"
                 if first_prompt:
                     p2_screen += f"\n{draw_notice}\n{DIM}{'-' * 56}{RESET}"
                     first_prompt = False
-                p2_screen += "\n" + build_skill_slots(p2_skills, p2_mp) + f"\n{DIM}输入 C 可发送聊天消息{RESET}"
+                p2_screen += "\n" + build_skill_slots(p2, p1) + f"\n{DIM}输入 C 可发送聊天消息{RESET}"
 
-                valid_choices = [str(i + 1) for i in range(len(p2_skills))]
-                prompt = f"选择要使用的技能 {BOLD}[1-{len(p2_skills)}]{RESET}，{BOLD}[0]{RESET} 结束回合，{MAGENTA}[C]{RESET} 聊天: "
-                sk_choice = p2.ask(p2_screen, prompt, on_chat=host_on_chat, host_can_chat=True)
+                valid_choices = [str(i) for i in range(1, len(p2.skills) + 1)]
+                prompt = f"选择要使用的技能 {BOLD}[1-{len(p2.skills)}]{RESET}，{BOLD}[0]{RESET} 结束回合，{MAGENTA}[C]{RESET} 聊天: "
+                sk_choice = p2_rc.ask(p2_screen, prompt, on_chat=host_on_chat, host_can_chat=True)
                 while sk_choice not in valid_choices and sk_choice != "0":
-                    sk_choice = p2.ask(
+                    sk_choice = p2_rc.ask(
                         p2_screen,
-                        f"{RED}输入无效，请选择 1-{len(p2_skills)} 或 0 结束回合: {RESET}",
+                        f"{RED}输入无效，请选择 1-{len(p2.skills)} 或 0 结束回合: {RESET}",
                         on_chat=host_on_chat,
                         host_can_chat=True,
                     )
@@ -723,29 +699,25 @@ def play_online_match(p2: RemoteClient):
 
             chosen_skill = my_skills.pop(int(sk_choice) - 1)
             if player == 0:
-                p1_hp, p1_mp, p2_hp, p2_mp = use_skill(
-                    chosen_skill, p1_hp, p1_mp, p2_hp, p2_mp, p1_skills
-                )
+                p2 = p1.use_skill(chosen_skill, p2)
             else:
-                p2_hp, p2_mp, p1_hp, p1_mp = use_skill(
-                    chosen_skill, p2_hp, p2_mp, p1_hp, p1_mp, p2_skills
-                )
+                p1 = p2.use_skill(chosen_skill, p1)
 
             if chosen_skill != "🎁 补给":
                 actions_left -= 1
 
         if player == 0:
-            p1_mp = min(MAX_MP, p1_mp + 1)
+            p1.mp += 1
         else:
-            p2_mp = min(MAX_MP, p2_mp + 1)
+            p2.mp += 1
 
         turns_played += 1
-        if p1_hp <= 0 or p2_hp <= 0 or turns_played >= MAX_ROUNDS * 2:
+        if not (p1.alive and p2.alive) or turns_played >= MAX_ROUNDS * 2:
             break
         player = 1 - player
 
-    end_screen = build_end_screen(p1_hp, p1_mp, p2_hp, p2_mp, round_num)
-    p2.send_screen(end_screen + f"\n{DIM}等待房主决定是否再来一局...{RESET}", None)
+    end_screen = build_end_screen(p1, p2, round_num)
+    p2_rc.send_screen(end_screen + f"\n{DIM}等待房主决定是否再来一局...{RESET}", None)
     clear_screen()
     print(end_screen)
     choice = input(f"输入 {BOLD}R{RESET} 再来一局，直接按 {BOLD}Enter{RESET} 结束联机并返回主菜单: ").strip().lower()
@@ -778,8 +750,15 @@ def run_host_mode():
 
             with conn:
                 p2 = RemoteClient(conn)
-                start_screen = build_rules_block(f"最多 {MAX_ROUNDS} 回合 · 联机对战", "玩家 1 (房主)", "玩家 2 (客机)")
-                p2.send_screen(start_screen + f"\n{CYAN}✅ 已连接至房主 ({addr[0]})，等待房主开始游戏...{RESET}", None)
+                start_screen = build_rules_block(
+                    f"最多 {MAX_ROUNDS} 回合 · 联机对战",
+                    "玩家 1 (房主)",
+                    "玩家 2 (客机)",
+                )
+                p2.send_screen(
+                    start_screen + f"\n{CYAN}✅ 已连接至房主 ({addr[0]})，等待房主开始游戏...{RESET}",
+                    None,
+                )
 
                 clear_screen()
                 print(start_screen + f"\n{YELLOW}✅ 玩家 2 ({addr[0]}) 已加入房间！{RESET}")
@@ -826,7 +805,7 @@ def run_join_mode():
                             break
                         try:
                             msg = json.loads(line)
-                        except Exception:
+                        except Exception:  # noqa: S112
                             continue
                         t = msg.get("type")
                         if t == "chat":
@@ -904,6 +883,7 @@ def run_join_mode():
 
 # --- Mode 5: Standalone Chat Room ---
 
+
 def chat_loop(sock, my_name):
     stop = threading.Event()
     rfile = sock.makefile("r", encoding="utf-8")
@@ -915,7 +895,7 @@ def chat_loop(sock, my_name):
                     break
                 try:
                     msg = json.loads(line)
-                except Exception:
+                except Exception:  # noqa: S112
                     continue
                 print(f"\n{MAGENTA}[{msg.get('from', '对方')}] {msg.get('text', '')}{RESET}")
                 print(f"{BOLD}我: {RESET}", end="", flush=True)
@@ -1026,6 +1006,7 @@ def run_chat_mode():
 
 # --- Main Menu ---
 
+
 def main_menu():
     while True:
         local_ip = get_local_ip()
@@ -1061,6 +1042,9 @@ def main_menu():
 
 
 if __name__ == "__main__":
+    # Enable ANSI colors in Windows terminals
+    os.system("")  # noqa: S605, S607
+
     try:
         main_menu()
     finally:
