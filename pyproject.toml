@@ -18,7 +18,7 @@ build-backend = "uv_build"
 reportSelfClsParameterName = "none"
 
 [tool.ruff]
-line-length = 256
+line-length = 128
 lint = { ignore = [
   "S104",
 ] }
