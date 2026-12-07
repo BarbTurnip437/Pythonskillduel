@@ -19,6 +19,8 @@ reportSelfClsParameterName = "none"
 
 [tool.ruff]
 line-length = 128
-lint = { ignore = [
+
+[tool.ruff.lint]
+ignore = [
   "S104",
-] }
+]

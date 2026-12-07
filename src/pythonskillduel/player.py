@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import random
-from typing import Iterable, Mapping, Optional, Self
+from typing import Iterable, Optional, Self
 from skils import Deck, Skill, chose_skill
 
 
@@ -76,7 +76,7 @@ class Player:
             self.public_skill_slots.append(False)
         return drawn
 
-    def pop_skill(self, index: int = -1) -> Skill: 
+    def pop_skill(self, index: int = -1) -> Skill:
         del self.public_skill_slots[index]
         return self.skills.pop(index)
 
@@ -94,12 +94,6 @@ class Player:
 
     def __and__(self, other: Player) -> PlayerGroup:
         return PlayerGroup(None, self, other)
-
-    def __pos__(self) -> PlayerGroup:
-        return PlayerGroup(self)
-
-    def __neg__(self) -> PlayerGroup:
-        return PlayerGroup(None, self)
 
     def to_json(self):
         return {
@@ -120,11 +114,11 @@ class PlayerGroup:
             case None, []:
                 return f"{type(self).__name__}()"
             case None, [member]:
-                return f"(-{member.name})"
+                return f"{type(self).__name__}({None}, {member.name})"
             case None, members:
                 return f"({' & '.join(p.name for p in members)})"
             case leader, []:
-                return f"(+{leader.name})"
+                return f"{type(self).__name__}({leader.name})"
             case leader, members:
                 return f"({leader.name} >> {' & '.join(p.name for p in members)})"
             case _:
@@ -138,18 +132,25 @@ class PlayerGroup:
         self.members.append(other)
         return self
 
+    def __iter__(self):
+        yield from self.members
+
+    # 使用这三个运算符保证一定会返回玩家，否则报错 IndexError
+    # 实际 except 的时候建议使用 LookupError
     def __invert__(self):
         return random.choice(self.members)
+
+    def __pos__(self):
+        return self.leader if self.leader is not None else self.members[0]
 
     def __neg__(self):
         return self.members.pop()
 
-    def __iter__(self):
-        yield from self.members
-
     def use_skill(self, skill: Skill):
         assert skill.effect is not None
         return skill.effect(self)
+
+    __call__ = use_skill
 
 
 if __name__ == "__main__":
@@ -180,8 +181,8 @@ if __name__ == "__main__":
 
     print()
     print(PlayerGroup())
-    print((-p1))
+    print(PlayerGroup(None, p1))
     print((p1 & p2))
-    print((+p1))
+    print(PlayerGroup(p1))
     print((p1 >> p2))
     print((p1 >> p2 & p3))

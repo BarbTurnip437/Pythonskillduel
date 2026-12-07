@@ -3,40 +3,21 @@ from __future__ import annotations
 import json
 import os
 import queue
-import random
 import socket
 import sys
 import threading
 import time
 from copy import deepcopy
-from enum import StrEnum, auto
-from textwrap import dedent
-from typing import Any, Iterable, Literal, TypedDict
 
+from game import GameAI, GameLAN, GameLocal
 from player import Player
-from skils import Deck, Skill, chose_skill
+from skils import Skill
+from color import *
 
 DEFAULT_PORT = 5555
 DEFAULT_CHAT_PORT = DEFAULT_PORT + 1
 
 MAX_ROOM_CLIENTS = 10
-
-BOLD = "\033[1m"
-DIM = "\033[90m"
-BLACK = "\033[30m"
-WHITE = "\033[97m"
-CYAN = "\033[96m"
-YELLOW = "\033[93m"
-RED = "\033[91m"
-MAGENTA = "\033[95m"
-GREEN = "\033[92m"
-
-BG_BLACK = "\033[40m"
-BG_CYAN = "\033[46m"
-BG_YELLOW = "\033[43m"
-BG_WHITE = "\033[47m"
-
-RESET = f"\033[0m{BG_BLACK}{WHITE}"
 
 
 EMOTE_CATEGORIES = [
@@ -129,385 +110,10 @@ def clear_screen():
         print(f"{BG_BLACK}{WHITE}" + ("\n" * 50), end="", flush=True)
 
 
-def get_max_actions(round_num: int):
-    return min((round_num - 1) // 2 + 1, 3)
-    # return {
-    #     1: 1,
-    #     2: 1,
-    #     3: 2,
-    #     4: 2,
-    # }.get(round_num, 3)
 
 
-def get_live_preview(skill: Skill, player: Player, other: Player):
-    player = deepcopy(player)
-    other = deepcopy(other)
-    player_before = deepcopy(player)
-    other_before = deepcopy(other)
-    cost = (player >> other).use_skill(skill)
-
-    effects = []
-    if other_before.hp - other.hp:
-        effects.append(f"{other_before.hp - other.hp} 伤")
-    if other_before.mp - other.mp:
-        effects.append(f"对方扣除 {other_before.mp - other.mp} MP")
-    if player.hp - player_before.hp:
-        effects.append(f"{player.hp - player_before.hp:+} HP")
-    if player.mp - player_before.mp:
-        effects.append(f"{player.mp - player_before.mp:+} MP")
-    if len(player.skills) - len(player_before.skills):
-        effects.append(f"{len(player.skills) - len(player_before.skills):+} 技能")
-    if len(other_before.public_skill_slots) - len(other.public_skill_slots):
-        effects.append(f"窥 {len(other_before.public_skill_slots) - len(other.public_skill_slots)} 牌")
-
-    if cost < 0:
-        cost_str = f" (加{-cost}次数)"
-    elif cost == 0:
-        cost_str = " (不耗次数)"
-    elif cost == 1:
-        cost_str = ""
-    else:
-        cost_str = f" ({cost}费)"
-
-    return f"→ {BOLD}{' / '.join(effects) if effects else '无效果'}{cost_str}{RESET}"
-
-
-class GamePhase(StrEnum):
-    COMBAT = auto()
-    ENDED = auto()
-
-
-class GameState:
-    MAX_ROUNDS = 12
-
-    def __init__(self, p1: Player | None = None, p2: Player | None = None):
-        self.p1 = p1 if p1 is not None else Player("玩家 1")
-        self.p2 = p2 if p2 is not None else Player("玩家 2")
-        self.reset()
-
-    def reset(self):
-        self.first_player = random.choice([0, 1])
-        self.active_player = self.first_player
-        self.turns_played = 0
-        self.actions_left = 1
-        self.surrender_by = None
-        self.last_draw = ""
-        self.last_action_log = ""
-        self.last_emote_banner = ""
-        self.phase: GamePhase = GamePhase.COMBAT
-        self.begin_turn(first=True)
-
-    @property
-    def round_num(self):
-        return (self.turns_played // 2) + 1
-
-    @property
-    def max_actions(self):
-        return get_max_actions(self.round_num)
-
-    def evaluate_active_player(self) -> tuple[Player, Player]:
-        p = self.p1 if self.active_player == 0 else self.p2
-        opp = self.p2 if self.active_player == 0 else self.p1
-        return p, opp
-
-    def begin_turn(self, first=False):
-        p, _ = self.evaluate_active_player()
-        self.actions_left = self.max_actions
-
-        drawn = p.draw_skill()
-        if drawn:
-            self.last_draw = f"✨ 本回合获得: {drawn}"
-        else:
-            self.last_draw = f"⚠️ 技能栏已满 ({len(p.skills)}/{p.MAX_SKILLS})，未抽取新技能"
-
-        if first:
-            first_name = self.p1.name if self.first_player == 0 else self.p2.name
-            self.last_action_log = f"🎲 随机先手: 本局由 {first_name} 先攻！"
-
-    def apply_skill(self, skill_idx: int):
-        p, opp = self.evaluate_active_player()
-
-        chosen = p.pop_skill(skill_idx)
-        cost = (p >> opp).use_skill(chosen)
-        self.actions_left -= cost
-        self.last_action_log = f"⚡ {p.name} 使用了 {chosen}"
-
-        if not (p.alive and opp.alive):
-            self.phase = GamePhase.ENDED
-        elif self.actions_left <= 0 or not p.skills:
-            self.end_turn()
-
-    def end_turn(self):
-        p, opp = self.evaluate_active_player()
-
-        p.mp += 1
-        self.turns_played += 1
-        if not (p.alive and opp.alive) or self.turns_played >= self.MAX_ROUNDS * 2:
-            self.phase = GamePhase.ENDED
-            return
-        self.active_player ^= 1  # = not self.active_player
-        self.begin_turn(first=False)
-
-    def surrender(self, player_idx):
-        self.surrender_by = player_idx
-        p = self.p1 if player_idx == 0 else self.p2
-        p.hp = 0
-        self.phase = GamePhase.ENDED
-
-    def to_snapshot(self, viewer_role, *, spectators_count=0, pending_swap=None, queue_len=0) -> GameSnapshot:
-        return {
-            "self": deepcopy(self),
-            "viewer_role": viewer_role,
-            "spectators_count": spectators_count,
-            "pending_swap": pending_swap,
-            "queue_len": queue_len,
-        }
-
-
-class GameSnapshot(TypedDict):
-    self: GameState
-    viewer_role: Literal[0, 1, 2]  # 几个魔法常量 作用未知
-    spectators_count: int
-    pending_swap: Any | None  # 代码看不懂，我也不知道这里应该是什么数据类型
-    queue_len: int
-
-
-class BaseGame:
-    def __init__(self, game_state: GameState | None = None) -> None:
-        self.game_state = game_state if game_state is not None else GameState()
-
-    def build_header(self, extra_tag="") -> str:
-        turn_badge = (
-            f"{BG_CYAN}{BLACK}{BOLD} {self.game_state.p1.name} {RESET}"
-            if self.game_state.active_player == 0
-            else f"{BG_YELLOW}{BLACK}{BOLD} {self.game_state.p2.name} {RESET}"
-        )
-        action_info = (
-            f"  |  剩余出招: {BOLD}{self.game_state.actions_left}/{self.game_state.max_actions}{RESET}"
-            if self.game_state.actions_left is not None
-            else ""
-        )
-        lines = [
-            f"{DIM}{'=' * 52}{RESET}",
-            f"{BOLD}第 {self.game_state.round_num}/{self.game_state.MAX_ROUNDS} 回合{RESET}"
-            + f"  |  当前行动: {turn_badge}{action_info}{extra_tag}",
-            f"{DIM}{'=' * 52}{RESET}",
-            f"  {CYAN}{self.game_state.p1.name:<12}{RESET}"
-            + f" HP: {BOLD}{self.game_state.p1.hp}{RESET}/{self.game_state.p1.MAX_HP}"
-            + f"   MP: {BOLD}{self.game_state.p1.mp}{RESET}/{self.game_state.p1.MAX_MP}",
-            f"  {YELLOW}{self.game_state.p2.name:<12}{RESET}"
-            + f" HP: {BOLD}{self.game_state.p2.hp}{RESET}/{self.game_state.p2.MAX_HP}"
-            + f"   MP: {BOLD}{self.game_state.p2.mp}{RESET}/{self.game_state.p2.MAX_MP}",
-            f"{DIM}{'-' * 52}{RESET}",
-        ]
-        return "\n".join(lines)
-
-    def _build_skill_display(self, p: Player, *, indexed=False) -> list[str]:
-        if not p.skills:
-            return [f"  {DIM}(暂无技能){RESET}"]
-
-        return [
-            (
-                "  "
-                + "    ".join(
-                    f"{DIM}{f'{idx + 1}' if indexed else '•'}{RESET} {p.skills[idx].name}"
-                    f"{f'{MAGENTA}[明]{RESET}' if (idx < len(p.public_skill_slots) and p.public_skill_slots[idx]) else ''}"
-                    for idx in range(row_start, min(row_start + 3, len(p.skills)))
-                )
-            )
-            for row_start in range(0, len(p.skills), 3)
-        ]
-
-    def build_skill_slots(self, p: Player, title="你的技能栏") -> str:
-        lines = [f"{BOLD}{title} ({len(p.skills)}/{p.MAX_SKILLS}):{RESET}"]
-        lines.extend(self._build_skill_display(p))
-        lines.append(f"{DIM}{'-' * 52}{RESET}")
-        return "\n".join(lines)
-
-    def build_skill_slots_interactive(self, p: Player, opp: Player, title="你的技能栏") -> str:
-        lines = [f"{BOLD}{title} ({len(p.skills)}/{p.MAX_SKILLS}):{RESET}"]
-        lines.extend(self._build_skill_display(p, indexed=True))
-
-        unique_in_hand = list(dict.fromkeys(p.skills))
-        if unique_in_hand:
-            lines.append(f"{DIM}{'-' * 52}{RESET}")
-            lines.append(f"{BOLD}手牌效果 {DIM}(当前 {p.mp} MP){RESET}:")
-            lines.extend(f"  {sk.name}  {DIM}{sk.description}{RESET} {get_live_preview(sk, p, opp)}" for sk in unique_in_hand)
-
-        lines.append(f"{DIM}{'-' * 52}{RESET}")
-        return "\n".join(lines)
-
-    def build_opp_intel_view(self, opp: Player, p: Player):
-        total = len(opp.skills)
-        revealed = [sk for sk, k in zip(opp.skills, opp.public_skill_slots) if k]
-        hidden_cnt = total - len(revealed)
-        lines = [
-            f"{BOLD}🔍 敌方情报 — {opp.name} (手牌 {total}/{opp.MAX_SKILLS}，已探明 {len(revealed)} 张):{RESET}",
-            f"{DIM}{'-' * 52}{RESET}",
-        ]
-        if total == 0:
-            lines.append(f"  {DIM}(敌方当前无手牌){RESET}")
-        else:
-            if revealed:
-                lines.append(f"  {MAGENTA}已探明技能:{RESET}")
-                lines.extend(
-                    f"    • {BOLD}{sk.name}{RESET}  {DIM}{sk.description}{RESET} {get_live_preview(sk, opp, p)}"
-                    for sk in revealed
-                )
-            else:
-                lines.append(f"  {DIM}(尚未探明任何敌方技能，可使用 👁️ 侦察 获取情报){RESET}")
-            if hidden_cnt > 0:
-                lines.append(f"  {DIM}未知暗牌: 🎴 × {hidden_cnt} 张{RESET}")
-        lines.append(f"{DIM}{'-' * 52}{RESET}")
-        lines.append(f"{BOLD}按 [I] 或直接按 [Enter] 返回己方手牌视图{RESET}")
-        return "\n".join(lines)
-
-    def main_loop(self):
-        raise NotImplementedError
-
-
-class GameAI(BaseGame):
-    def __init__(self, game_state: GameState | None = None) -> None:
-        super().__init__(
-            game_state
-            if game_state is not None
-            else GameState(
-                Player("玩家 (你)"),
-                Player("🤖 AI 对手"),
-            )
-        )
-
-    def main_loop(self):
-        clear_screen()
-        print(build_rules_block(f"最多 {self.game_state.MAX_ROUNDS} 回合 · 挑战智能 AI", "玩家 (你)", "🤖 AI 对手"))
-        input(f"{BOLD}按 Enter 开始...{RESET}")
-
-        while True:
-            self.game_state.reset()
-            show_intel = False
-
-            def render_ai(emote_cat=None, picking=False):
-                clear_screen()
-                print(render_snapshot(game.to_snapshot(0), show_intel=show_intel))
-                if picking:
-                    print(build_emote_menu(emote_cat))
-
-            while game.phase == "combat":
-                if game.active_player == 0:
-                    render_ai()
-                    if show_intel:
-                        cmd = input().strip()
-                        if cmd.upper() in ("I", ""):
-                            show_intel = False
-                        continue
-
-                    valid = [str(i + 1) for i in range(len(game.skills[0]))]
-                    sk_choice = input(
-                        f"技能 {BOLD}[1-{len(game.skills[0])}]{RESET}，{BOLD}[0]{RESET} 结束，{CYAN}[I]{RESET} 情报，{YELLOW}[E]{RESET} 表情，{RED}[Q]{RESET} 投降: "
-                    ).strip()
-                    while sk_choice not in valid and sk_choice.upper() not in ("0", "Q", "I", "E"):
-                        sk_choice = input(f"{RED}无效输入，请选择 1-{len(game.skills[0])}、0、I、E 或 Q: {RESET}").strip()
-
-                    if sk_choice.upper() == "I":
-                        show_intel = True
-                    elif sk_choice.upper() == "E":
-                        chosen_emote = pick_emote_local(render_ai)
-                        if chosen_emote:
-                            game.last_emote_banner = f"{game.p1_name}: “{chosen_emote}”"
-                            if random.random() < 0.7:
-                                ai_reply = random.choice(list(EMOTE_MAP.values()))
-                                game.last_emote_banner += f"   |   {game.p2_name}: “{ai_reply}”"
-                    elif sk_choice.upper() == "Q":
-                        game.surrender(0)
-                    elif sk_choice == "0":
-                        game.end_turn()
-                    else:
-                        game.apply_skill(int(sk_choice) - 1)
-                else:
-                    show_intel = False
-                    render_ai()
-                    print(f"{YELLOW}🤖 AI 正在思考策略...{RESET}")
-                    time.sleep(0.85)
-                    unk = sum(1 for k in game.known[0] if not k)
-                    idx = ai_choose_next_skill(
-                        game.skills[1],
-                        game.hp[1],
-                        game.mp[1],
-                        game.hp[0],
-                        game.mp[0],
-                        game.actions_left,
-                        game.round_num,
-                        game.max_actions,
-                        unknown_opp_cnt=unk,
-                    )
-                    if idx is None:
-                        game.end_turn()
-                    else:
-                        game.apply_skill(idx)
-                        if random.random() < 0.25:
-                            game.last_emote_banner = f"{game.p2_name}: “{random.choice(list(EMOTE_MAP.values()))}”"
-                        render_ai()
-                        print(f"{YELLOW}🤖 AI 行动中...{RESET}")
-                        time.sleep(0.7)
-
-            render_ai()
-            choice = input(f"输入 {BOLD}R{RESET} 再来一局，直接按 {BOLD}Enter{RESET} 返回主菜单: ").strip().lower()
-            if choice != "r":
-                break
-
-
-class GameLocal(BaseGame): ...
-
-
-class GameLAN(BaseGame): ...
-
-
-def build_rules_block(mode_subtitle, p1_label="玩家 1", p2_label="玩家 2"):
-    lines = [
-        f"{DIM}{'=' * 48}{RESET}",
-        f"{BOLD}          ⚔️  随 机 技 能 对 决  ⚔️{RESET}",
-        f"{DIM}           {mode_subtitle}{RESET}",
-        f"{DIM}{'=' * 48}{RESET}",
-        f"  初始: {BOLD}{START_HP}{RESET} HP / {BOLD}{START_MP}{RESET} MP / {BOLD}{START_SKILLS}{RESET} 技能 (上限 {MAX_SKILLS})",
-        f"  出招: 第 1–3 回合 {BOLD}1{RESET} 次，第 4+ 回合 {BOLD}2{RESET} 次",
-        f"  指令: {CYAN}I{RESET} 敌方情报 | {YELLOW}E{RESET} 战术表情 | {MAGENTA}C{RESET} 聊天 | {RED}Q{RESET} 投降",
-        f"  联机: {GREEN}/join{RESET} 申请上场 | {GREEN}/y{RESET} 同意 | {GREEN}/spec{RESET} 观战\n",
-        f"{BOLD}技能一览{RESET}",
-    ]
-    for name, desc in SKILLS.items():
-        lines.append(f"  {name}  {DIM}{desc}{RESET}")
-    lines.append(f"{DIM}{'-' * 48}{RESET}")
-    return "\n".join(lines)
-
-
-def build_end_screen(p1_hp, p1_mp, p2_hp, p2_mp, round_num, p1_name="玩家 1", p2_name="玩家 2", surrender_by=None):
-    if surrender_by == 0:
-        banner = f"             {BG_YELLOW}{BLACK}{BOLD}   🏳️ {p1_name} 投降 · {p2_name} 获胜   {RESET}\n"
-    elif surrender_by == 1:
-        banner = f"             {BG_CYAN}{BLACK}{BOLD}   🏳️ {p2_name} 投降 · {p1_name} 获胜   {RESET}\n"
-    elif p1_hp == p2_hp:
-        banner = f"             {BG_WHITE}{BLACK}{BOLD}   🤝 势均力敌 · 平局   {RESET}\n"
-    elif p1_hp > p2_hp:
-        banner = f"             {BG_CYAN}{BLACK}{BOLD}   🏆 {p1_name} 获得胜利   {RESET}\n"
-    else:
-        banner = f"             {BG_YELLOW}{BLACK}{BOLD}   🏆 {p2_name} 获得胜利   {RESET}\n"
-
-    lines = [
-        f"{DIM}{'=' * 52}{RESET}",
-        f"{BOLD}                 🏁  对 决 结 束  🏁{RESET}",
-        f"{DIM}                 共进行 {round_num} / {MAX_ROUNDS} 回合{RESET}",
-        f"{DIM}{'=' * 52}{RESET}\n",
-        banner,
-        f"{BOLD}最终战绩{RESET}",
-        f"  {CYAN}{p1_name:<12}{RESET} 剩余 HP: {BOLD}{max(0, p1_hp)}{RESET}   剩余 MP: {BOLD}{p1_mp}{RESET}",
-        f"  {YELLOW}{p2_name:<12}{RESET} 剩余 HP: {BOLD}{max(0, p2_hp)}{RESET}   剩余 MP: {BOLD}{p2_mp}{RESET}\n",
-        f"{DIM}{'-' * 52}{RESET}",
-    ]
-    return "\n".join(lines)
-
-
-def build_emote_menu(cat_id=None):
-    if not cat_id:
+def build_emote_menu(cat_id: str | None = None):
+    if cat_id is None:
         lines = [f"{BOLD}选择表情类型 {DIM}(可直接输入两位如 62、910 秒发，回车取消){RESET}:"]
         row1 = [f"{YELLOW}[{cid}]{RESET}{cname}" for cid, cname, _ in EMOTE_CATEGORIES[:5]]
         row2 = [f"{YELLOW}[{cid}]{RESET}{cname}" for cid, cname, _ in EMOTE_CATEGORIES[5:]]
@@ -536,7 +142,7 @@ def get_emote_prompt(cat_id):
 def pick_emote_local(render_fn):
     cat = None
     while True:
-        render_fn(emote_cat=cat, picking=True)
+        render_fn(emote_cat=cat)
         raw = input(f"{YELLOW}{get_emote_prompt(cat)}{RESET}").strip()
         if not raw:
             return None
@@ -550,131 +156,6 @@ def pick_emote_local(render_fn):
         else:
             code = f"{cat}{raw}"
             return EMOTE_MAP.get(code)
-
-
-def render_snapshot(snap, chat_history=None, show_intel=False):
-    phase = snap["phase"]
-    role = snap["viewer_role"]
-    spec_cnt = snap.get("spectators_count", 0)
-    spec_tag = f"  |  👁️ 观战: {BOLD}{spec_cnt}{RESET}" if spec_cnt > 0 else ""
-    q_cnt = snap.get("queue_len", 0)
-    q_tag = f" (排队 {q_cnt} 人)" if q_cnt > 1 else ""
-
-    if phase == "lobby":
-        lines = [
-            build_rules_block(f"最多 {MAX_ROUNDS} 回合 · 联机对战室", snap["p1_name"], snap["p2_name"]),
-            f"  对战席: {CYAN}{BOLD}{snap['p1_name']}{RESET}  VS  {YELLOW}{BOLD}{snap['p2_name']}{RESET}{spec_tag}",
-        ]
-        if snap.get("last_emote_banner"):
-            lines.append(f"  {BG_YELLOW}{BLACK}{BOLD} {snap['last_emote_banner']} {RESET}")
-        if snap.get("pending_swap"):
-            lines.append(f"  {GREEN}{BOLD}🔔 {snap['pending_swap']} 申请加入对战席！{q_tag}{RESET}")
-        if chat_history:
-            lines.append(f"{DIM}--- 房间聊天 ---{RESET}")
-            for s, txt in chat_history[-6:]:
-                lines.append(f"  {MAGENTA}{s}{RESET}: {txt}")
-        lines.append(f"{DIM}{'-' * 52}{RESET}")
-        return "\n".join(lines)
-
-    if phase == "ended":
-        lines = [
-            build_end_screen(
-                snap["hp"][0],
-                snap["mp"][0],
-                snap["hp"][1],
-                snap["mp"][1],
-                snap["round_num"],
-                snap["p1_name"],
-                snap["p2_name"],
-                snap["surrender_by"],
-            ),
-            f"  对战席: {CYAN}{BOLD}{snap['p1_name']}{RESET}  VS  {YELLOW}{BOLD}{snap['p2_name']}{RESET}{spec_tag}",
-        ]
-        if snap.get("last_emote_banner"):
-            lines.append(f"  {BG_YELLOW}{BLACK}{BOLD} {snap['last_emote_banner']} {RESET}")
-        if snap.get("pending_swap"):
-            lines.append(f"  {GREEN}{BOLD}🔔 {snap['pending_swap']} 申请替换上场！{q_tag}{RESET}")
-        if chat_history:
-            lines.append(f"{DIM}--- 赛后聊天 ---{RESET}")
-            for s, txt in chat_history[-6:]:
-                lines.append(f"  {MAGENTA}{s}{RESET}: {txt}")
-        lines.append(f"{DIM}{'-' * 52}{RESET}")
-        return "\n".join(lines)
-
-    active = snap["active_player"]
-    lines = [
-        build_header(
-            snap["round_num"],
-            active,
-            snap["hp"][0],
-            snap["mp"][0],
-            snap["hp"][1],
-            snap["mp"][1],
-            snap["p1_name"],
-            snap["p2_name"],
-            snap["actions_left"],
-            snap["max_actions"],
-            extra_tag=spec_tag,
-        )
-    ]
-    if snap.get("last_emote_banner"):
-        lines.append(f"{BG_YELLOW}{BLACK}{BOLD} {snap['last_emote_banner']} {RESET}")
-    if snap.get("last_action_log"):
-        lines.append(f"{BOLD}{snap['last_action_log']}{RESET}")
-    if snap.get("last_draw") and role == active:
-        lines.append(f"{CYAN}{BOLD}{snap['last_draw']}{RESET}")
-    if snap.get("pending_swap"):
-        lines.append(f"{GREEN}{BOLD}🔔 {snap['pending_swap']} 申请下局替换上场！{q_tag}{RESET}")
-    lines.append(f"{DIM}{'-' * 52}{RESET}")
-
-    if role == 0:
-        if show_intel:
-            lines.append(build_opp_intel_view(snap["p2_name"], snap["p2_skills"], snap.get("p2_known", []), snap["mp"][1]))
-        else:
-            known_cnt = sum(1 for k in snap.get("p2_known", []) if k)
-            lines.append(
-                build_skill_slots(
-                    snap["p1_skills"], snap["mp"][0], "你的技能栏", interactive=(active == 0), known_flags=snap.get("p1_known")
-                )
-            )
-            lines.append(f"{DIM}敌方情报: 已探明 {known_cnt}/{len(snap['p2_skills'])} 张 (按 [I] 切换查看){RESET}")
-    elif role == 1:
-        if show_intel:
-            lines.append(build_opp_intel_view(snap["p1_name"], snap["p1_skills"], snap.get("p1_known", []), snap["mp"][0]))
-        else:
-            known_cnt = sum(1 for k in snap.get("p1_known", []) if k)
-            lines.append(
-                build_skill_slots(
-                    snap["p2_skills"], snap["mp"][1], "你的技能栏", interactive=(active == 1), known_flags=snap.get("p2_known")
-                )
-            )
-            lines.append(f"{DIM}敌方情报: 已探明 {known_cnt}/{len(snap['p1_skills'])} 张 (按 [I] 切换查看){RESET}")
-    else:
-        lines.append(
-            build_skill_slots(
-                snap["p1_skills"],
-                snap["mp"][0],
-                f"{snap['p1_name']} 的技能栏",
-                interactive=False,
-                known_flags=snap.get("p1_known"),
-            )
-        )
-        lines.append(
-            build_skill_slots(
-                snap["p2_skills"],
-                snap["mp"][1],
-                f"{snap['p2_name']} 的技能栏",
-                interactive=False,
-                known_flags=snap.get("p2_known"),
-            )
-        )
-
-    if chat_history:
-        lines.append(f"{DIM}--- 最近聊天 ---{RESET}")
-        for s, txt in chat_history[-4:]:
-            lines.append(f"  {MAGENTA}{s}{RESET}: {txt}")
-        lines.append(f"{DIM}{'-' * 52}{RESET}")
-    return "\n".join(lines)
 
 
 def simulate_action(skill_name, ai_hp, ai_mp, p_hp, p_mp):
@@ -720,57 +201,6 @@ def evaluate_state(ai_hp, ai_mp, p_hp, p_mp, cards_spent, round_num, max_actions
     return ai_hp * hp_weight - p_hp * opp_hp_weight + (ai_mp - p_mp * 0.7) * mp_weight + intel_bonus - cards_spent * card_cost
 
 
-def ai_choose_next_skill(ai_skills, ai_hp, ai_mp, p_hp, p_mp, actions_left, round_num, max_actions, unknown_opp_cnt=0):
-    if not ai_skills or actions_left <= 0:
-        return None
-
-    best_score = evaluate_state(ai_hp, ai_mp, p_hp, p_mp, 0, round_num, max_actions)
-    best_first_idx = None
-    has_lethal = False
-
-    def dfs(remaining_indices, cur_ai_hp, cur_ai_mp, cur_p_hp, cur_p_mp, acts, spent, first_idx, intel_gain):
-        nonlocal best_score, best_first_idx, has_lethal
-        if spent > 0:
-            if cur_p_hp <= 0:
-                has_lethal = True
-            score = evaluate_state(cur_ai_hp, cur_ai_mp, cur_p_hp, cur_p_mp, spent, round_num, max_actions, intel_gain)
-            if score > best_score:
-                best_score = score
-                best_first_idx = first_idx
-
-        if acts == 0 or cur_p_hp <= 0:
-            return
-
-        seen_types = set()
-        for idx in remaining_indices:
-            sk = ai_skills[idx]
-            if sk in ("🎁 补给", "👁️ 侦察") or sk in seen_types:
-                continue
-            seen_types.add(sk)
-
-            n_ai_hp, n_ai_mp, n_p_hp, n_p_mp = simulate_action(sk, cur_ai_hp, cur_ai_mp, cur_p_hp, cur_p_mp)
-            next_rem = [i for i in remaining_indices if i != idx]
-            dfs(
-                next_rem,
-                n_ai_hp,
-                n_ai_mp,
-                n_p_hp,
-                n_p_mp,
-                acts - 1,
-                spent + 1,
-                idx if first_idx is None else first_idx,
-                intel_gain,
-            )
-
-    dfs(list(range(len(ai_skills))), ai_hp, ai_mp, p_hp, p_mp, actions_left, 0, None, 0.0)
-    if not has_lethal:
-        if "👁️ 侦察" in ai_skills and (p_hp <= 2 or unknown_opp_cnt > 0):
-            return ai_skills.index("👁️ 侦察")
-        if "🎁 补给" in ai_skills and len(ai_skills) <= MAX_SKILLS - 2:
-            return ai_skills.index("🎁 补给")
-    return best_first_idx
-
-
 def run_local_2p_mode():
     clear_screen()
     print(build_rules_block(f"最多 {MAX_ROUNDS} 回合 · 同屏双人对决"))
@@ -783,7 +213,7 @@ def run_local_2p_mode():
         show_intel = False
         while game.phase == "combat":
             p = game.active_player
-            p_name = game.p1_name if p == 0 else game.p2_name
+            p_name = game.p1_name if p == 0 else game.p2.name
             if game.turns_played != last_turn:
                 last_turn = game.turns_played
                 show_intel = False
@@ -798,15 +228,15 @@ def run_local_2p_mode():
                         game.hp[1],
                         game.mp[1],
                         game.p1_name,
-                        game.p2_name,
+                        game.p2.name,
                     )
                 )
                 input(f"请将屏幕交给 {turn_color}{BOLD}{p_name}{RESET}，准备好后按 {BOLD}Enter{RESET} 查看手牌...")
 
-            def render_2p(emote_cat=None, picking=False):
+            def render_2p(emote_cat: str | None = None):
                 clear_screen()
                 print(render_snapshot(game.to_snapshot(p), show_intel=show_intel))
-                if picking:
+                if emote_cat is not None:
                     print(build_emote_menu(emote_cat))
 
             render_2p()
@@ -1004,7 +434,7 @@ def run_host_mode():
 
     def sync_names():
         game.p1_name = "房主" if seats[0] == 0 else (sessions[seats[0]].name if seats[0] in sessions else "(空位)")
-        game.p2_name = "房主" if seats[1] == 0 else (sessions[seats[1]].name if seats[1] in sessions else "(等待加入)")
+        game.p2.name = "房主" if seats[1] == 0 else (sessions[seats[1]].name if seats[1] in sessions else "(等待加入)")
 
     def broadcast_chat(sender, text):
         chat_history.append((sender, text))
@@ -1058,7 +488,7 @@ def run_host_mode():
                         flush=True,
                     )
             elif host_role in (0, 1):
-                opp_name = game.p2_name if host_role == 0 else game.p1_name
+                opp_name = game.p2.name if host_role == 0 else game.p1_name
                 print(f"{YELLOW}⏳ 等待 {opp_name} 出招... (打字聊天 / I 情报 / E 表情 / Q 投降 / /y 同意替换){RESET}")
             else:
                 print(f"{GREEN}👁️ 房主观战中 (打字聊天 / E 表情 / /join 申请入座 / /y 同意替换){RESET}")
@@ -1457,7 +887,7 @@ def run_join_mode():
             return
 
         my_skills = latest_snap["p1_skills"] if role == 0 else latest_snap["p2_skills"]
-        opp_name = latest_snap["p2_name"] if role == 0 else latest_snap["p1_name"]
+        opp_name = latest_snap["p2.name"] if role == 0 else latest_snap["p1_name"]
 
         if phase == "combat" and active == role:
             if client_submode == "chat":
@@ -1744,7 +1174,7 @@ def main_menu():
         choice = input(f"选择 {BOLD}[0-5]{RESET}: ").strip()
 
         if choice == "1":
-            run_ai_mode()
+            GameAI().main()
         elif choice == "2":
             run_local_2p_mode()
         elif choice == "3":
